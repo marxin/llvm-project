@@ -13,7 +13,6 @@
 #include "lld/Common/Filesystem.h"
 #include "lld/Common/ErrorHandler.h"
 #include "llvm/Config/llvm-config.h"
-#include "llvm/Support/FileOutputBuffer.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
@@ -116,19 +115,21 @@ void lld::unlinkAsync(StringRef path) {
 // and after all the only reliable way of doing that is to actually
 // create a file. But we don't want to do that in this function
 // because LLD shouldn't update any file if it will end in a failure.
-// We also don't want to reimplement heuristics to determine if a
-// file is writable. So we'll let FileOutputBuffer do the work.
-//
-// FileOutputBuffer doesn't touch a destination file until commit()
-// is called. We use that class without calling commit() to predict
-// if the given file is writable.
+// We open the file with CD_OpenAlways to test writability without
+// truncating an existing file. If the file doesn't exist yet, a
+// zero-byte placeholder is created and will be overwritten on success.
 std::error_code lld::tryCreateFile(StringRef path) {
   llvm::TimeTraceScope timeScope("Try create output file");
   if (path.empty())
     return std::error_code();
   if (path == "-")
     return std::error_code();
-  return errorToErrorCode(FileOutputBuffer::create(path, 1).takeError());
+  int fd;
+  if (std::error_code ec =
+          sys::fs::openFileForWrite(path, fd, sys::fs::CD_OpenAlways))
+    return ec;
+  ::close(fd);
+  return std::error_code();
 }
 
 // Creates an empty file to and returns a raw_fd_ostream to write to it.

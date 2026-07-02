@@ -1191,7 +1191,8 @@ void Writer::assignAddresses(OutputSegment *seg) {
 void Writer::openFile() {
   Expected<std::unique_ptr<FileOutputBuffer>> bufferOrErr =
       FileOutputBuffer::create(config->outputFile, fileOff,
-                               FileOutputBuffer::F_executable);
+                               FileOutputBuffer::F_executable |
+                                   FileOutputBuffer::F_mmap);
 
   if (!bufferOrErr)
     fatal("failed to open " + config->outputFile + ": " +
