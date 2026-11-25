@@ -37,7 +37,13 @@ LLDB_PLUGIN_DEFINE(JITLoaderGDB)
 
 namespace {
 // Debug Interface Structures
-enum jit_actions_t { JIT_NOACTION = 0, JIT_REGISTER_FN, JIT_UNREGISTER_FN };
+enum jit_actions_t {
+  JIT_NOACTION = 0,
+  JIT_REGISTER_FN,
+  JIT_UNREGISTER_FN,
+  JIT_REGISTER_FN_V2,
+  JIT_UNREGISTER_FN_V2,
+};
 
 template <typename ptr_t> struct jit_code_entry {
   ptr_t next_entry;   // pointer
@@ -46,9 +52,17 @@ template <typename ptr_t> struct jit_code_entry {
   uint64_t symfile_size;
 };
 
+template <typename ptr_t> struct jit_code_entry_v2 {
+  ptr_t next_entry;   // pointer
+  ptr_t prev_entry;   // pointer
+  ptr_t symfile_addr; // pointer
+  uint64_t symfile_size;
+  uint64_t load_bias;
+};
+
 template <typename ptr_t> struct jit_descriptor {
   uint32_t version;
-  uint32_t action_flag; // Values are jit_action_t
+  uint32_t action_flag; // Values are jit_actions_t
   ptr_t relevant_entry; // pointer
   ptr_t first_entry;    // pointer
 };
@@ -113,8 +127,8 @@ static PluginProperties &GetGlobalPluginProperties() {
 }
 
 template <typename ptr_t>
-static bool ReadJITEntry(const addr_t from_addr, Process *process,
-                         jit_code_entry<ptr_t> *entry) {
+static bool ReadJITEntry(const addr_t from_addr, Process *process, bool is_v2,
+                         jit_code_entry_v2<ptr_t> *entry) {
   lldbassert(from_addr % sizeof(ptr_t) == 0);
 
   ArchSpec::Core core = process->GetTarget().GetArchitecture().GetCore();
@@ -122,7 +136,8 @@ static bool ReadJITEntry(const addr_t from_addr, Process *process,
                      core <= ArchSpec::kCore_x86_32_last;
   uint8_t uint64_align_bytes = i386_target ? 4 : 8;
   const size_t data_byte_size =
-      llvm::alignTo(sizeof(ptr_t) * 3, uint64_align_bytes) + sizeof(uint64_t);
+      llvm::alignTo(sizeof(ptr_t) * 3, uint64_align_bytes) +
+      sizeof(uint64_t) * (is_v2 ? 2 : 1);
 
   Status error;
   DataBufferHeap data(data_byte_size, 0);
@@ -139,6 +154,7 @@ static bool ReadJITEntry(const addr_t from_addr, Process *process,
   entry->symfile_addr = extractor.GetAddress(&offset);
   offset = llvm::alignTo(offset, uint64_align_bytes);
   entry->symfile_size = extractor.GetU64(&offset);
+  entry->load_bias = is_v2 ? extractor.GetU64(&offset) : 0;
 
   return true;
 }
@@ -304,8 +320,10 @@ bool JITLoaderGDB::ReadJITDescriptorImpl(bool all_entries) {
   }
 
   while (jit_relevant_entry != 0) {
-    jit_code_entry<ptr_t> jit_entry;
-    if (!ReadJITEntry(jit_relevant_entry, m_process, &jit_entry)) {
+    const bool is_v2 =
+        jit_action == JIT_REGISTER_FN_V2 || jit_action == JIT_UNREGISTER_FN_V2;
+    jit_code_entry_v2<ptr_t> jit_entry;
+    if (!ReadJITEntry(jit_relevant_entry, m_process, is_v2, &jit_entry)) {
       LLDB_LOGF(log, "JITLoaderGDB::%s failed to read JIT entry at 0x%" PRIx64,
                 __FUNCTION__, jit_relevant_entry);
       return false;
@@ -315,7 +333,7 @@ bool JITLoaderGDB::ReadJITDescriptorImpl(bool all_entries) {
     const size_t &symbolfile_size = (size_t)jit_entry.symfile_size;
     ModuleSP module_sp;
 
-    if (jit_action == JIT_REGISTER_FN) {
+    if (jit_action == JIT_REGISTER_FN || jit_action == JIT_REGISTER_FN_V2) {
       LLDB_LOGF(log,
                 "JITLoaderGDB::%s registering JIT entry at 0x%" PRIx64
                 " (%" PRIu64 " bytes)",
@@ -343,8 +361,9 @@ bool JITLoaderGDB::ReadJITDescriptorImpl(bool all_entries) {
         module_sp->GetObjectFile()->GetSymtab();
 
         m_jit_objects.insert(std::make_pair(symbolfile_addr, module_sp));
-        if (auto image_object_file =
-                llvm::dyn_cast<ObjectFileMachO>(module_sp->GetObjectFile())) {
+        auto *image_object_file =
+            llvm::dyn_cast<ObjectFileMachO>(module_sp->GetObjectFile());
+        if (!is_v2 && image_object_file) {
           const SectionList *section_list = image_object_file->GetSectionList();
           if (section_list) {
             uint64_t vmaddrheuristic = 0;
@@ -356,7 +375,7 @@ bool JITLoaderGDB::ReadJITDescriptorImpl(bool all_entries) {
           }
         } else {
           bool changed = false;
-          module_sp->SetLoadAddress(target, 0, true, changed);
+          module_sp->SetLoadAddress(target, jit_entry.load_bias, true, changed);
         }
 
         module_list.AppendIfNeeded(module_sp);
@@ -370,7 +389,8 @@ bool JITLoaderGDB::ReadJITDescriptorImpl(bool all_entries) {
                   "JIT entry at 0x%" PRIx64,
                   __FUNCTION__, symbolfile_addr);
       }
-    } else if (jit_action == JIT_UNREGISTER_FN) {
+    } else if (jit_action == JIT_UNREGISTER_FN ||
+               jit_action == JIT_UNREGISTER_FN_V2) {
       LLDB_LOGF(log, "JITLoaderGDB::%s unregistering JIT entry at 0x%" PRIx64,
                 __FUNCTION__, symbolfile_addr);
 
